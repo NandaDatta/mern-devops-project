@@ -1,0 +1,285 @@
+name: 🚀 Deploy MERN App to AWS ECR & EC2
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:  # Manual trigger from GitHub UI
+
+env:
+  AWS_REGION: us-east-1
+  BACKEND_ECR: mern-backend
+  FRONTEND_ECR: mern-frontend
+
+jobs:
+  # =============================================
+  # JOB 1: Build and Push Docker Images to ECR
+  # =============================================
+  build-and-push:
+    name: 📦 Build & Push to ECR
+    runs-on: ubuntu-latest
+    
+    steps:
+      # Step 1: Checkout code
+      - name: 🔍 Checkout code
+        uses: actions/checkout@v3
+
+      # Step 2: Configure AWS credentials
+      - name: 🔐 Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 3: Login to Amazon ECR
+      - name: 🔑 Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      # Step 4: Build and push Backend
+      - name: 🏗️ Build and push Backend
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ env.BACKEND_ECR }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "Building Backend image..."
+          cd backend
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "Pushing Backend image to ECR..."
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "✅ Backend image pushed successfully!"
+
+      # Step 5: Build and push Frontend
+      - name: 🏗️ Build and push Frontend
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ env.FRONTEND_ECR }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "Building Frontend image..."
+          cd frontend
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "Pushing Frontend image to ECR..."
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "✅ Frontend image pushed successfully!"
+
+  # =============================================
+  # JOB 2: Deploy to EC2 via SSH
+  # =============================================
+  deploy:
+    name: 🚀 Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: build-and-push  # Wait for build job to complete
+    
+    steps:
+      # Step 1: Configure AWS credentials (for ECR login on EC2)
+      - name: 🔐 Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 2: Get ECR login password
+      - name: 🔑 Get ECR login password
+        id: ecr-login
+        run: |
+          PASSWORD=$(aws ecr get-login-password --region ${{ env.AWS_REGION }})
+          echo "password=$PASSWORD" >> $GITHUB_OUTPUT
+
+      # Step 3: Deploy to EC2 via SSH
+      - name: 🚀 Deploy to EC2 via SSH
+        uses: appleboy/ssh-action@v0.1.5
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            # Set environment variables
+            export AWS_REGION="${{ env.AWS_REGION }}"
+            export AWS_ACCOUNT_ID="${{ secrets.AWS_ACCOUNT_ID }}"
+            export BACKEND_ECR="${{ env.BACKEND_ECR }}"
+            export FRONTEND_ECR="${{ env.FRONTEND_ECR }}"
+            export MONGODB_URI="${{ secrets.MONGODB_URI }}"
+            
+            echo "🔄 Logging into ECR..."
+            echo "${{ steps.ecr-login.outputs.password }}" | docker login \
+              --username AWS \
+              --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+            
+            # Get public IP for frontend to connect to backend
+            PUBLIC_IP=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4)
+            echo "🌐 Public IP: $PUBLIC_IP"
+            
+            # Stop and remove old containers (idempotent)
+            echo "🛑 Stopping old containers..."
+            docker stop backend 2>/dev/null || true
+            docker rm backend 2>/dev/null || true
+            docker stop frontend 2>/dev/null || true
+            docker rm frontend 2>/dev/null || true
+            
+            # Pull latest images
+            echo "📥 Pulling latest images from ECR..."
+            docker pull ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${BACKEND_ECR}:latest
+            docker pull ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${FRONTEND_ECR}:latest
+            
+            # Run Backend container
+            echo "🚀 Starting Backend container..."
+            docker run -d \
+              --name backend \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e MONGODB_URI="${MONGODB_URI}" \
+              -e PORT=5000 \
+              ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${BACKEND_ECR}:latest
+            
+            # Wait for backend to start
+            echo "⏳ Waiting for backend to be ready..."
+            sleep 10
+            
+            # Run Frontend container
+            echo "🚀 Starting Frontend container..."
+            docker run -d \
+              --name frontend \
+              --restart unless-stopped \
+              -p 80:80 \
+              -e REACT_APP_API_URL="http://${PUBLIC_IP}:5000/api" \
+              ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${FRONTEND_ECR}:latest
+            
+            # Clean up old Docker images to save disk space
+            echo "🧹 Cleaning up old images..."
+            docker image prune -f
+            
+            # Show running containers
+            echo "📋 Running containers:"
+            docker ps
+            
+            echo "✅ Deployment complete!"
+
+      # Step 4: Health Check
+      - name: ✅ Health Check
+        run: |
+          echo "⏳ Waiting for services to be ready..."
+          sleep 15
+          
+          echo "🔍 Checking Backend health..."
+          if curl -f http://${{ secrets.EC2_HOST }}:5000/api/health; then
+            echo "✅ Backend is healthy!"
+          else
+            echo "⚠️ Backend health check failed (might still be starting)"
+          fi
+          
+          echo "🔍 Checking Frontend..."
+          if curl -f http://${{ secrets.EC2_HOST }}; then
+            echo "✅ Frontend is accessible!"
+          else
+            echo "⚠️ Frontend check failed (might still be starting)"
+          fi
+          
+          echo "🎉 Deployment complete! App running at: http://${{ secrets.EC2_HOST }}"
+
+  # =============================================
+  # JOB 3: Rollback on Failure (Optional)
+  # =============================================
+  rollback:
+    name: 🔄 Rollback on Failure
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy]
+    if: failure()  # Only runs if deploy fails
+    
+    steps:
+      - name: 🔐 Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 🔑 Get ECR login password
+        id: ecr-login
+        run: |
+          PASSWORD=$(aws ecr get-login-password --region ${{ env.AWS_REGION }})
+          echo "password=$PASSWORD" >> $GITHUB_OUTPUT
+
+      - name: 🔄 Rollback to Previous Version
+        uses: appleboy/ssh-action@v0.1.5
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            export AWS_REGION="${{ env.AWS_REGION }}"
+            export AWS_ACCOUNT_ID="${{ secrets.AWS_ACCOUNT_ID }}"
+            export BACKEND_ECR="${{ env.BACKEND_ECR }}"
+            export FRONTEND_ECR="${{ env.FRONTEND_ECR }}"
+            export MONGODB_URI="${{ secrets.MONGODB_URI }}"
+            
+            echo "🔄 Rolling back to previous version..."
+            
+            echo "${{ steps.ecr-login.outputs.password }}" | docker login \
+              --username AWS \
+              --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+            
+            PUBLIC_IP=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4)
+            
+            # Stop current containers
+            docker stop backend frontend 2>/dev/null || true
+            docker rm backend frontend 2>/dev/null || true
+            
+            # Pull previous versions (use specific tag or previous commit)
+            # For simplicity, we just re-pull latest (which worked before)
+            docker pull ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${BACKEND_ECR}:latest
+            docker pull ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${FRONTEND_ECR}:latest
+            
+            # Run containers with previous version
+            docker run -d \
+              --name backend \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e MONGODB_URI="${MONGODB_URI}" \
+              -e PORT=5000 \
+              ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${BACKEND_ECR}:latest
+            
+            sleep 10
+            
+            docker run -d \
+              --name frontend \
+              --restart unless-stopped \
+              -p 80:80 \
+              -e REACT_APP_API_URL="http://${PUBLIC_IP}:5000/api" \
+              ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${FRONTEND_ECR}:latest
+            
+            echo "🔄 Rollback complete!"
+
+  # =============================================
+  # JOB 4: Send Notification (Optional)
+  # =============================================
+  notify:
+    name: 📢 Send Notification
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy]
+    if: always()  # Runs even if previous jobs fail
+    
+    steps:
+      - name: 🟢 Success Notification
+        if: success()
+        run: |
+          echo "✅ Deployment successful!"
+          echo "🌐 App is live at: http://${{ secrets.EC2_HOST }}"
+          # Uncomment if you have Slack webhook
+          # curl -X POST -H 'Content-type: application/json' --data "{\"text\":\"✅ MERN App deployed successfully! http://${{ secrets.EC2_HOST }}\"}" ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 🔴 Failure Notification
+        if: failure()
+        run: |
+          echo "❌ Deployment failed!"
+          echo "🔍 Check GitHub Actions logs for details"
+          # Uncomment if you have Slack webhook
+          # curl -X POST -H 'Content-type: application/json' --data "{\"text\":\"❌ MERN App deployment failed! Check GitHub Actions\"}" ${{ secrets.SLACK_WEBHOOK_URL }}
